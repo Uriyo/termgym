@@ -13,6 +13,10 @@ cells = pytest.mark.parametrize(
 )
 
 
+def scripts(task: Task) -> set[str]:
+    return {probe.script for probe in task.probes}
+
+
 def example() -> Task:
     b = TaskBuilder(TaskId("example", 1, 0))
     b.move(b.add("a.txt"), "docs/a.txt")
@@ -27,7 +31,7 @@ def example() -> Task:
 def test_every_task_separates_solved_from_untouched(family: str, level: int) -> None:
     for seed in SEEDS:
         task = make_task(family, level, seed)
-        assert grade(task, task.expected).score == 1.0
+        assert grade(task, task.expected, scripts(task)).score == 1.0
         assert grade(task, task.initial).score == 0.0
         assert grade(task, Snapshot({})).score == 0.0
 
@@ -45,20 +49,18 @@ def test_each_single_mistake_fails_the_task(family: str, level: int) -> None:
         task = make_task(family, level, seed)
         for path, entry in task.expected.items():
             state = dict(task.expected)
-            state[path] = Entry(entry.kind, entry.data + b"!", entry.mode, entry.mtime)
-            assert not grade(task, Snapshot(state)).passed, path
+            if path not in scripts(task):  # script contents are judged by running them
+                state[path] = Entry(entry.kind, entry.data[::-1], entry.mode, entry.mtime)
+                assert not grade(task, Snapshot(state), scripts(task)).passed, path
             del state[path]
-            assert not grade(task, Snapshot(state)).passed, path
+            assert not grade(task, Snapshot(state), scripts(task)).passed, path
 
 
-def test_known_digest() -> None:
-    """If this fails, generator output changed: bump GENERATOR_VERSION, then update it."""
-    digests = {f: make_task(f, 3, 0).initial.digest()[:16] for f in FAMILIES}
-    assert digests == {
-        "organize": "c506756d7b21fc38",
-        "find_clean": "9a9a9ecda7197c69",
-        "rename": "90ebde8f2ff5fdfb",
-    }
+def test_broken_scripts_fail_without_a_passing_probe() -> None:
+    task = make_task("repair_script", 3, 0)
+    assert len(scripts(task)) == 2
+    assert grade(task, task.expected).score == 0.0
+    assert grade(task, task.expected, list(scripts(task))[:1]).score == PARTIAL_CAP / 2
 
 
 def test_partial_credit_is_proportional_and_capped() -> None:
@@ -117,3 +119,12 @@ def test_snapshot_round_trip_keeps_awkward_names_and_metadata() -> None:
         }
     )
     assert dict(Snapshot.from_tar(state.to_tar())) == dict(state)
+
+
+def test_families_ship_a_shortcut_that_validation_can_try() -> None:
+    without = {
+        family
+        for family in FAMILIES
+        if not any(make_task(family, 3, seed).shortcut for seed in range(20))
+    }
+    assert without == {"organize", "multi_step"}

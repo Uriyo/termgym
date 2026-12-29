@@ -82,9 +82,16 @@ def _shift(b: TaskBuilder) -> Task:
         "file is overwritten.\n" + _RULES
     )
     pattern = rf"{prefix}_(\d\d)\.md"
-    return b.build(
-        instruction, _oracle(pattern, f"f'{prefix}_{{int(m[1]) + {step}:02d}}.md'", "True")
-    )
+    oracle = _oracle(pattern, f"f'{prefix}_{{int(m[1]) + {step}:02d}}.md'", "True")
+    return b.build(instruction, oracle, _careless(prefix, step))
+
+
+def _careless(prefix: str, step: int) -> str:
+    """Renames from low to high, so files overwrite each other."""
+    return f"""for i in $(seq -w 1 40); do
+  find . -name "{prefix}_$i.md" -execdir mv "{prefix}_$i.md" \\
+    "{prefix}_$(printf %02d $((10#$i + {step}))).md" \\;
+done"""
 
 
 def _oracle(pattern: str, new_name: str, reverse: str) -> str:

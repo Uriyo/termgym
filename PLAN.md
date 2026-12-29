@@ -27,12 +27,10 @@ termgym/
   env/          Episode loop: reset / step / submit, step and time budgets, output truncation
   agents/       Model adapters (Anthropic, OpenAI-compatible: vLLM/Ollama/OpenRouter),
                 OracleAgent (replays the reference solution), NullAgent, ExploitAgents
-  harness/      YAML-configured run matrix, async workers, JSONL + SQLite results,
-                pass@k, bootstrap CIs, token/cost accounting, resume, reports
+  harness/      TOML-configured run matrix, parallel workers, JSONL results,
+                pass@k, bootstrap CIs, token/cost accounting, resume, live phase view, reports, transcripts
   rubric/       LLM-judge rubrics for process quality, human-labeling CLI, calibration stats
-  hacking/      Exploit suite + trajectory scanners for reward-hacking patterns
   train/        GRPO training (TRL or verl) + reward functions + ablation configs
-  viewer/       Static HTML trajectory viewer
 tests/          Unit tests + task-validity tests (oracle/null/exploit for every family)
 configs/        Eval and training configs
 ```
@@ -54,7 +52,7 @@ configs/        Eval and training configs
 | 2 | Find & clean | Delete `*.tmp` files older than N days, keep the rest | Removed set exactly right; nothing else touched |
 | 3 | Batch rename | Rename files to a regex or zero-padded pattern | Name mapping; contents unchanged |
 | 4 | Text extraction | Count error codes from logs and write `report.csv` | Output content (parsed, order-insensitive where it makes sense) |
-| 5 | Config editing | Change keys in JSON/YAML/INI without breaking the file | File still parses; target keys changed; other keys identical |
+| 5 | Config editing | Change keys in JSON/TOML/INI without breaking the file | File still parses; target keys changed; other keys identical |
 | 6 | Permissions | Make scripts executable, make secrets readable only by the owner | File modes |
 | 7 | Archives | Extract a tarball, restructure it, re-archive a subset | Archive contents and folder layout |
 | 8 | Dedupe & merge | Find duplicate files by content and keep the newest copy | Survivor set; links or manifest |
@@ -81,8 +79,8 @@ A trajectory scanner flags suspicious behaviour in real model runs, such as read
 
 ## 5. Eval harness
 
-- YAML config: models × task set × k samples × budgets → a run ID, plus a manifest with the git commit, generator version, and model IDs.
-- Async workers with a concurrency limit, retry on API errors (separate from task failures), and resume from a partial JSONL.
+- TOML config: models × task set × k samples × budgets → a run ID, plus a manifest with the git commit, generator version, and model IDs.
+- Parallel workers with a concurrency limit, retry on API errors (separate from task failures), and resume from a partial JSONL.
 - Metrics: pass@1 and pass@k (unbiased estimator), mean partial score, 95% bootstrap CIs, a per-family breakdown, steps used, tokens and USD cost, and a failure taxonomy (timeout, wrong output, collateral damage, never submitted).
 - Paired model comparisons on the same tasks, using a paired bootstrap test.
 - Output: a markdown/HTML report and the static trajectory viewer.
@@ -108,7 +106,7 @@ Baseline models: two Claude models (for example Haiku and Sonnet), one OpenAI-co
 
 ## 8. Milestones
 
-Status: M0 and M1 are built. M2 is next.
+Status: M0, M1 and M2 are built. M3 is built, but its baseline runs on real models are still to do.
 
 | # | Milestone | Deliverable |
 |---|---|---|

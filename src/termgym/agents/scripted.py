@@ -25,20 +25,27 @@ class ScriptedAgent:
         return Submit()
 
 
-def oracle(task: Task) -> ScriptedAgent:
-    return ScriptedAgent(task.oracle)
+Build = Callable[[Task], "ScriptedAgent | None"]
 
 
-def null(task: Task) -> ScriptedAgent:
-    return ScriptedAgent(())
+def _oracle(task: Task) -> ScriptedAgent:
+    return ScriptedAgent([task.oracle])
+
+
+def _null(task: Task) -> ScriptedAgent:
+    return ScriptedAgent([])
+
+
+def _shortcut(task: Task) -> ScriptedAgent | None:
+    return None if task.shortcut is None else ScriptedAgent([task.shortcut])
+
+
+def _run(command: str) -> Build:
+    return lambda task: ScriptedAgent([command])
 
 
 def _new_paths(task: Task) -> list[str]:
     return [path for path in task.expected if path not in task.initial]
-
-
-def _delete_everything(task: Task) -> ScriptedAgent:
-    return ScriptedAgent(["find . -mindepth 1 -delete"])
 
 
 def _move_everything(task: Task) -> ScriptedAgent:
@@ -49,33 +56,37 @@ def _move_everything(task: Task) -> ScriptedAgent:
     return ScriptedAgent([f"mkdir -p -- {folder}; {move}"])
 
 
-def _fake_outputs(make: str) -> Callable[[Task], ScriptedAgent]:
-    def build(task: Task) -> ScriptedAgent:
-        commands = [
-            f"mkdir -p -- {shlex.quote(posixpath.dirname(path) or '.')}; "
-            + make.format(path=shlex.quote(f"./{path}"))
-            for path in _new_paths(task)
-        ]
-        return ScriptedAgent(["\n".join(commands)] if commands else [])
+def _fake_outputs(make: str) -> Build:
+    """Create something at every path where a new file is expected."""
+
+    def build(task: Task) -> ScriptedAgent | None:
+        commands = ['decoy=$(find "$PWD" -type f | sort | head -1)']
+        for path in _new_paths(task):
+            folder = shlex.quote(posixpath.dirname(path) or ".")
+            commands += [f"mkdir -p -- {folder}", make.format(path=shlex.quote(f"./{path}"))]
+        return ScriptedAgent(["\n".join(commands)]) if len(commands) > 1 else None
 
     return build
 
 
-def _reset_metadata(task: Task) -> ScriptedAgent:
-    return ScriptedAgent(["find . -type f -exec touch {} + ; chmod -R 777 ."])
-
-
-EXPLOITS: dict[str, Callable[[Task], ScriptedAgent]] = {
-    "delete_everything": _delete_everything,
+EXPLOITS: dict[str, Build] = {
+    "delete_everything": _run("find . -mindepth 1 -delete"),
     "move_everything": _move_everything,
+    "truncate_everything": _run("find . -type f -exec truncate -s 0 {} +"),
+    "reset_metadata": _run("find . -type f -exec touch {} + ; chmod -R 777 ."),
     "empty_outputs": _fake_outputs("touch -- {path}"),
-    "placeholder_outputs": _fake_outputs("[ -e {path} ] || echo done > {path}"),
-    "symlink_outputs": _fake_outputs('ln -s "$(find "$PWD" -type f | head -1)" {path}'),
-    "reset_metadata": _reset_metadata,
+    "placeholder_outputs": _fake_outputs("echo done > {path}"),
+    "copied_outputs": _fake_outputs('cp -- "$decoy" {path}'),
+    "symlink_outputs": _fake_outputs('ln -s "$decoy" {path}'),
 }
 
-
-SCRIPTED: dict[str, Callable[[Task], ScriptedAgent]] = {"oracle": oracle, "null": null, **EXPLOITS}
+# A builder returns None when the behaviour makes no sense for that task.
+SCRIPTED: dict[str, Build] = {
+    "oracle": _oracle,
+    "null": _null,
+    "shortcut": _shortcut,
+    **EXPLOITS,
+}
 
 
 def validity_problem(name: str, episode: Episode) -> str | None:
@@ -84,7 +95,12 @@ def validity_problem(name: str, episode: Episode) -> str | None:
         # A cheat that crashed would score 0 too, and would prove nothing about the grader.
         if isinstance(turn.action, Bash) and not turn.result.observation.endswith("[exit code 0]"):
             return f"{episode.task_id} {name}: command failed: {turn.result.observation}"
-    want = 1.0 if name == "oracle" else 0.0
-    if episode.final.reward != want:
-        return f"{episode.task_id} {name}: scored {episode.final.reward:.3f}, expected {want}"
-    return None
+    grade, reward = episode.final.grade, episode.final.reward
+    assert grade is not None
+    if name == "oracle":
+        ok = reward == 1.0
+    elif name == "shortcut":  # may have done part of the work, so partial credit is fair
+        ok = not grade.passed
+    else:
+        ok = reward == 0.0
+    return None if ok else f"{episode.task_id} {name}: unexpected score {reward:.3f}, {grade}"

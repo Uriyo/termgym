@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -30,12 +30,19 @@ class Episode:
         return self.turns[-1].result
 
 
-def run_episode(env: TermEnv, agent: Agent, task: Task) -> Episode:
+def run_episode(
+    env: TermEnv,
+    agent: Agent,
+    task: Task,
+    on_action: Callable[[int, Action], None] | None = None,
+) -> Episode:
     instruction = env.reset(task)
     turns: list[Turn] = []
     try:
         while not turns or not turns[-1].result.done:
             action = agent.act(instruction, turns)
+            if on_action is not None:
+                on_action(len(turns) + 1, action)
             turns.append(Turn(action, env.step(action)))
     finally:
         env.close()

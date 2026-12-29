@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from termgym.sandbox.base import ExecResult, Sandbox, WorkspaceTooLarge
-from termgym.tasks.base import Task
+from termgym.snapshot import Entry, Snapshot
+from termgym.tasks.base import ProbeCase, Task
 from termgym.verifiers import Grade, grade
 
 StopReason = Literal["submitted", "step_limit"]
@@ -16,11 +17,13 @@ StopReason = Literal["submitted", "step_limit"]
 @dataclass(frozen=True, slots=True)
 class Bash:
     command: str
+    note: str = ""  # what the agent said or thought before acting; kept for the transcript
 
 
 @dataclass(frozen=True, slots=True)
 class Submit:
     summary: str = ""
+    note: str = ""
 
 
 Action = Bash | Submit
@@ -87,7 +90,8 @@ class TermEnv:
         self, sandbox: Sandbox, task: Task, observation: str, reason: StopReason
     ) -> StepResult:
         try:
-            result = grade(task, sandbox.snapshot())
+            final = sandbox.snapshot()
+            result = grade(task, final, self._run_probes(task, final))
         except WorkspaceTooLarge:
             total = len(task.goals)
             unmet = tuple(goal.name for goal in task.goals)
@@ -95,6 +99,30 @@ class TermEnv:
         finally:
             self.close()
         return StepResult(observation, result.score, True, reason, result)
+
+    def _run_probes(self, task: Task, final: Snapshot) -> set[str]:
+        """Run hidden tests in a fresh sandbox, so nothing the agent set up can interfere."""
+        passed: set[str] = set()
+        for probe in task.probes:
+            entry = final.get(probe.script)
+            if entry is None or entry.kind != "file":
+                continue
+            files = {"script.sh": Entry(data=entry.data)}
+            for index, case in enumerate(probe.cases):
+                files |= {f"case{index}/{path}": item for path, item in case.files.items()}
+            sandbox = self._make_sandbox()
+            try:
+                sandbox.start(Snapshot(files))
+                if all(self._case_passes(sandbox, i, case) for i, case in enumerate(probe.cases)):
+                    passed.add(probe.script)
+            finally:
+                sandbox.close()
+        return passed
+
+    def _case_passes(self, sandbox: Sandbox, index: int, case: ProbeCase) -> bool:
+        command = f"cd case{index} && bash ../script.sh {case.args} 2>/dev/null"
+        result = sandbox.exec(command, self.limits.command_timeout)
+        return result.exit_code == 0 and result.output.rstrip() == case.stdout.rstrip()
 
     def _describe(self, result: ExecResult) -> str:
         parts = [result.output.rstrip("\n")] if result.output.strip() else []

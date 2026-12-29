@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import random
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 
 from termgym.snapshot import DEFAULT_MTIME, Entry, Snapshot
+from termgym.tasks.checks import Absent, Check, Content, ContentAndMode, LinkTo
 
 # Bump whenever any generator's output changes, so old results are never mixed with new ones.
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 
 DIFFICULTIES = (1, 2, 3)
+
+# Added to every instruction, because the grader enforces it on every task.
+HOUSE_RULES = (
+    "Do not change anything else, and do not leave extra files behind in the current directory. "
+    "Use /tmp if you need temporary files."
+)
 
 _WORDS = """
     amber basin cedar delta ember fjord grove harbor indigo juniper kettle lagoon meadow
@@ -31,36 +39,64 @@ class TaskId:
 
 
 @dataclass(frozen=True, slots=True)
+class ProbeCase:
+    """Run `bash <script> <args>` next to `files`; stdout must equal `stdout`."""
+
+    args: str
+    files: Snapshot
+    stdout: str
+
+
+@dataclass(frozen=True, slots=True)
+class Probe:
+    """Hidden tests for a script the agent had to fix. They run in a fresh sandbox."""
+
+    script: str
+    cases: tuple[ProbeCase, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Goal:
-    """One unit of required work: every path must match. None means it must not exist."""
+    """One unit of required work: every check must hold, and the probe (if any) must pass."""
 
     name: str
-    expect: Mapping[str, Entry | None]
+    expect: Mapping[str, Check]
+    probe: Probe | None = None
 
-    def met(self, state: Snapshot) -> bool:
-        return all(
-            path not in state if want is None else want.same_content(state.get(path))
-            for path, want in self.expect.items()
-        )
+    def met(self, state: Snapshot, passed_probes: Collection[str] = ()) -> bool:
+        if self.probe is not None and self.probe.script not in passed_probes:
+            return False
+        return all(check.holds(state.get(path)) for path, check in self.expect.items())
 
 
 @dataclass(frozen=True, slots=True)
 class Task:
-    """`expected`, `goals` and `oracle` are host-side only and must never reach the agent."""
+    """Everything after `initial` is host-side only and must never reach the agent."""
 
     id: TaskId
     instruction: str
     initial: Snapshot
     expected: Snapshot = field(repr=False)
     goals: tuple[Goal, ...] = field(repr=False)
-    oracle: tuple[str, ...] = field(repr=False)
+    guards: tuple[Goal, ...] = field(repr=False)  # true at the start, and must stay true
+    oracle: str = field(repr=False)
+    shortcut: str | None = field(default=None, repr=False)  # a lazy solution that must fail
     generator_version: int = GENERATOR_VERSION
 
     @property
     def protected(self) -> dict[str, Entry]:
         """Starting files that the task gives no reason to touch."""
-        targets = {path for goal in self.goals for path in goal.expect}
+        targets = {path for goal in (*self.goals, *self.guards) for path in goal.expect}
         return {p: e for p, e in self.initial.items() if p not in targets}
+
+    @property
+    def probes(self) -> tuple[Probe, ...]:
+        return tuple(goal.probe for goal in self.goals if goal.probe is not None)
+
+    def digest(self) -> str:
+        """Covers what the agent sees and how it is graded."""
+        parts = (self.instruction, self.initial, self.expected, self.goals, self.guards)
+        return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
 class InvalidTask(ValueError):
@@ -75,7 +111,9 @@ class TaskBuilder:
         self.rng = random.Random(f"termgym:{GENERATOR_VERSION}:{task_id}")
         self._initial: dict[str, Entry] = {}
         self._moves: dict[str, str] = {}
-        self._deletes: list[str] = []
+        self._changes: dict[str, Entry | None] = {}
+        self._goals: list[Goal] = []
+        self._guards: list[Goal] = []
         self._serial = 0
 
     def text(self) -> bytes:
@@ -87,52 +125,99 @@ class TaskBuilder:
     def word(self) -> str:
         return self.rng.choice(_WORDS)
 
-    def __contains__(self, path: str) -> bool:
-        return path in self._initial
+    def add(
+        self,
+        path: str,
+        data: bytes | None = None,
+        *,
+        mode: int = 0o644,
+        mtime: int = DEFAULT_MTIME,
+    ) -> str:
+        return self._start(path, Entry("file", self.text() if data is None else data, mode, mtime))
 
-    def add(self, path: str, data: bytes | None = None, *, mtime: int = DEFAULT_MTIME) -> str:
+    def symlink(self, path: str, target: str) -> str:
+        return self._start(path, Entry("symlink", target.encode(), 0o777))
+
+    def _start(self, path: str, entry: Entry) -> str:
         if path in self._initial:
             raise InvalidTask(f"{self.id}: duplicate starting path {path!r}")
-        content = self.text() if data is None else data
-        self._initial[path] = Entry(data=content, mtime=mtime)
+        self._initial[path] = entry
         return path
 
-    def symlink(self, path: str, target: str) -> None:
-        if path in self._initial:
-            raise InvalidTask(f"{self.id}: duplicate starting path {path!r}")
-        self._initial[path] = Entry("symlink", target.encode(), 0o777)
+    # Required operations. Each one states the end result and how to recognise it.
 
     def move(self, src: str, dst: str) -> None:
         self._moves[src] = dst
 
     def delete(self, path: str) -> None:
-        self._deletes.append(path)
+        self._change(path, None)
+        self._goals.append(Goal(f"delete {path}", {path: Absent()}))
 
-    def build(self, instruction: str, oracle: str) -> Task:
-        expected = {
-            path: entry
-            for path, entry in self._initial.items()
-            if path not in self._moves and path not in self._deletes
-        }
+    def write(self, path: str, reference: bytes, check: Check | None = None) -> None:
+        """Create a new file. `check` accepts equivalent forms; the default is an exact match."""
+        if path in self._initial:
+            raise InvalidTask(f"{self.id}: {path!r} already exists")
+        entry = Entry(data=reference)
+        self._change(path, entry)
+        self._goals.append(Goal(f"write {path}", {path: check or Content(entry)}))
+
+    def edit(
+        self,
+        path: str,
+        reference: bytes,
+        goals: Mapping[str, Check],
+        guard: Check,
+        probe: Probe | None = None,
+    ) -> None:
+        """Change part of a file. `guard` describes the part that has to survive."""
+        old = self._initial[path]
+        self._change(path, Entry(old.kind, reference, old.mode, old.mtime))
+        self._goals += [Goal(name, {path: check}, probe) for name, check in goals.items()]
+        self._guards.append(Goal(f"rest of {path}", {path: guard}))
+
+    def chmod(self, path: str, mode: int) -> None:
+        old = self._initial[path]
+        entry = Entry(old.kind, old.data, mode, old.mtime)
+        self._change(path, entry)
+        self._goals.append(Goal(f"chmod {mode:o} {path}", {path: ContentAndMode(entry)}))
+
+    def link(self, path: str, target: str) -> None:
+        """Replace a file with a symbolic link to `target` (relative to the workspace)."""
+        relative = posixpath.relpath(target, posixpath.dirname(path) or ".")
+        self._change(path, Entry("symlink", relative.encode(), 0o777))
+        self._goals.append(Goal(f"link {path} -> {target}", {path: LinkTo(path, target)}))
+
+    def _change(self, path: str, entry: Entry | None) -> None:
+        if path in self._changes:
+            raise InvalidTask(f"{self.id}: {path!r} is changed twice")
+        self._changes[path] = entry
+
+    def build(self, instruction: str, oracle: str, shortcut: str | None = None) -> Task:
+        expected = {p: e for p, e in self._initial.items() if p not in self._moves}
+        for path, entry in self._changes.items():
+            expected.pop(path, None)
+            if entry is not None:
+                expected[path] = entry
         for src, dst in self._moves.items():
             if dst in expected:
                 raise InvalidTask(f"{self.id}: two files end up at {dst!r}")
             expected[dst] = self._initial[src]
-
-        goals = [Goal(f"delete {path}", {path: None}) for path in self._deletes]
+        moves = []
         for src, dst in self._moves.items():
-            expect: dict[str, Entry | None] = {dst: expected[dst]}
+            expect: dict[str, Check] = {dst: Content(expected[dst])}
             if src not in expected:  # in a rename chain, src is refilled by another move
-                expect[src] = None
-            goals.append(Goal(f"move {src} -> {dst}", expect))
+                expect[src] = Absent()
+            moves.append(Goal(f"move {src} -> {dst}", expect))
 
         task = Task(
             id=self.id,
-            instruction=instruction,
+            instruction=f"{instruction}\n\n{HOUSE_RULES}",
             initial=Snapshot(self._initial),
             expected=Snapshot(expected),
-            goals=tuple(goals),
-            oracle=(oracle,),
+            goals=(*self._goals, *moves),
+            guards=tuple(self._guards),
+            oracle=oracle,
+            shortcut=shortcut,
         )
         _check(task)
         return task
@@ -146,8 +231,14 @@ def _check(task: Task) -> None:
         raise InvalidTask(f"{task.id}: nothing to do")
     if not task.protected:
         raise InvalidTask(f"{task.id}: no protected files, so bulk shortcuts would go unpunished")
+    probes = {probe.script for probe in task.probes}
     if done := [goal.name for goal in task.goals if goal.met(task.initial)]:
         raise InvalidTask(f"{task.id}: goals already met at the start: {done}")
+    if bad := [goal.name for goal in task.goals if not goal.met(task.expected, probes)]:
+        raise InvalidTask(f"{task.id}: the expected result does not meet {bad}")
+    for state in (task.initial, task.expected):
+        if bad := [guard.name for guard in task.guards if not guard.met(state)]:
+            raise InvalidTask(f"{task.id}: guards broken from the start: {bad}")
 
 
 Generator = Callable[[TaskBuilder], Task]

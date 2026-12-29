@@ -59,6 +59,7 @@ def generate(b: TaskBuilder) -> Task:
     instruction = (
         "Clean up the current directory and all of its subfolders, including hidden ones. "
         f"Delete every regular file for which all of these are true:\n{listing}\n"
-        f"Do not change or delete anything else.{extra}"
+        f"Keep everything else.{extra}"
     )
-    return b.build(instruction, f"{find} -delete")
+    shortcut = f"find . -type f -name '*.{ext}' -delete"
+    return b.build(instruction, f"{find} -delete", shortcut)

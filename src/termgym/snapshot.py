@@ -53,6 +53,9 @@ class Snapshot(Mapping[str, Entry]):
     def __len__(self) -> int:
         return len(self._entries)
 
+    def __repr__(self) -> str:
+        return f"Snapshot({len(self)} paths, {self.digest()})"
+
     def digest(self) -> str:
         return hashlib.sha256(self.to_tar()).hexdigest()
 

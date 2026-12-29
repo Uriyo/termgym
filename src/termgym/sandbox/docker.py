@@ -19,6 +19,7 @@ _ADMIN_LIMIT = 1_000_000
 # How long past the in-container limit to wait before giving up on `docker exec` itself.
 _GRACE = 3.0
 _KILLED = 137
+_USER = f"--user={AGENT_UID}:{AGENT_UID}"
 
 
 def image_tag() -> str:
@@ -63,24 +64,26 @@ class DockerSandbox:
             f'volume-opt=device=tmpfs,"volume-opt=o=size={WORKSPACE_MB}m,nr_inodes=20000,'
             f'uid={AGENT_UID},gid={AGENT_UID},mode=0755"'
         )
-        user = f"{AGENT_UID}:{AGENT_UID}"
         done = _docker(
             *("run", "--detach", "--rm", "--init", "--pull=never", "--label", LABEL),
-            *("--network=none", "--read-only", "--cap-drop=ALL", "--user", user),
+            *("--network=none", "--read-only", "--cap-drop=ALL"),
+            # The main process belongs to root so that the agent cannot kill its own container,
+            # which would turn a bad result into an "infrastructure failure". _USER runs commands.
+            "--user=0:0",
             *("--security-opt=no-new-privileges", "--pids-limit=128", "--cpus=1"),
             *("--memory=256m", "--memory-swap=256m", "--log-driver=none"),
             *("--tmpfs", "/tmp:size=16m,mode=1777", "--mount", workspace),
             *(self._image, "sleep", "infinity"),
         )
         self._container = _checked(done, "start a container").stdout.decode().strip()
-        untar = ("exec", "-i", self._container, "tar", "-xpf", "-", "-C", "/workspace")
+        untar = ("exec", "-i", _USER, self._container, "tar", "-xpf", "-", "-C", "/workspace")
         _checked(_docker(*untar, stdin=initial.to_tar()), "load the starting files")
 
     def exec(self, command: str, timeout: float) -> ExecResult:
         container = self._running()
         limit = ("timeout", "--signal=KILL", str(timeout))
         done = run_limited(
-            ["docker", "exec", container, *limit, "bash", "-c", command],
+            ["docker", "exec", _USER, container, *limit, "bash", "-c", command],
             timeout=timeout + _GRACE,
             limit=OUTPUT_LIMIT,
             merge_stderr=True,

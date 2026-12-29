@@ -1,12 +1,30 @@
 """Task families and the registry that turns a TaskId into a Task."""
 
-from termgym.tasks import find_clean, organize, rename
+from termgym.tasks import (
+    archives,
+    dedupe,
+    edit_config,
+    extract_text,
+    find_clean,
+    multi_step,
+    organize,
+    permissions,
+    rename,
+    repair_script,
+)
 from termgym.tasks.base import DIFFICULTIES, Generator, Task, TaskBuilder, TaskId
 
 FAMILIES: dict[str, Generator] = {
     "organize": organize.generate,
     "find_clean": find_clean.generate,
     "rename": rename.generate,
+    "extract_text": extract_text.generate,
+    "edit_config": edit_config.generate,
+    "permissions": permissions.generate,
+    "archives": archives.generate,
+    "dedupe": dedupe.generate,
+    "repair_script": repair_script.generate,
+    "multi_step": multi_step.generate,
 }
 
 

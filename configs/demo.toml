@@ -1,0 +1,20 @@
+# Try the harness for free: scripted agents stand in for models, and costs are simulated.
+name = "demo"
+per_cell = 1
+samples = 3
+workers = 8
+max_usd = 5.0
+
+[[models]]
+name = "demo-strong"
+provider = "demo"
+model = "scripted"
+price = { input = 1.0, output = 5.0 }
+params = { skill = 0.92, delay = 0.3 }
+
+[[models]]
+name = "demo-weak"
+provider = "demo"
+model = "scripted"
+price = { input = 0.1, output = 0.5 }
+params = { skill = 0.7, delay = 0.3 }
